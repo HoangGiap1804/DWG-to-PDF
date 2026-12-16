@@ -1,0 +1,108 @@
+
+# ==========================================
+# Visual Studio / .NET / WPF
+# ==========================================
+
+.vs/
+**/bin/
+**/obj/
+**/.vs/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# Visual Studio cache
+*.cache
+*.pdb
+*.ilk
+*.log
+
+# ==========================================
+# JetBrains / VS Code
+# ==========================================
+
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+!.vscode/launch.json
+!.vscode/tasks.json
+
+# ==========================================
+# Python
+# ==========================================
+
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Python packaging
+*.egg
+*.egg-info/
+.eggs/
+wheels/
+pip-wheel-metadata/
+
+# Testing / coverage
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+
+# Type checking / linting
+.mypy_cache/
+.pyre/
+.ruff_cache/
+
+# ==========================================
+# PyInstaller
+# ==========================================
+
+**/build/
+**/dist/
+*.spec.bak
+
+# ==========================================
+# Application settings / secrets
+# ==========================================
+
+.env
+.env.*
+!.env.example
+secrets.json
+appsettings.Local.json
+
+# ==========================================
+# Generated files
+# ==========================================
+
+*.tmp
+*.temp
+*.bak
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# ==========================================
+# DWG / DXF / PDF temporary outputs
+# ==========================================
+
+**/temp/
+**/tmp/
+**/output/
+*.dwl
+*.dwl2
+
+src/desktop/DWGToPDF.App/engine/dwg-to-pdf.exe
+src/python-engine/dist/dwg-to-pdf.exe
