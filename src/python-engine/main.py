@@ -130,6 +130,8 @@ def convert_one(
     oda_path: Path,
     index: int,
     total: int,
+    export_color: bool = False,
+    preserve_lineweights: bool = True,
 ) -> dict[str, Any]:
 
     source = Path(input_file).expanduser().resolve()
@@ -214,6 +216,8 @@ def convert_one(
             page_count = dxf_to_pdf(
                 dxf_file,
                 output_file,
+                export_color=export_color,
+                preserve_lineweights=preserve_lineweights,
             )
 
             render_seconds = time.perf_counter() - stage
@@ -332,6 +336,9 @@ def convert_request(
     successful = 0
     failed = 0
 
+    export_color = bool(get_option(options, "ExportColor", False))
+    preserve_lineweights = bool(get_option(options, "PreserveLineweights", True))
+
     emit({
         "type": "log",
         "message": f"Found {total} input file(s).",
@@ -349,6 +356,8 @@ def convert_request(
             oda_path=oda_path,
             index=index,
             total=total,
+            export_color=export_color,
+            preserve_lineweights=preserve_lineweights,
         )
 
         if result["success"]:
@@ -407,6 +416,8 @@ def convert_cli(
     input_file: str,
     output_dir: str,
     oda_path: str,
+    export_color: bool = False,
+    preserve_lineweights: bool = True,
 ) -> int:
 
     oda = resolve_oda_path(oda_path)
@@ -417,6 +428,8 @@ def convert_cli(
         oda_path=oda,
         index=1,
         total=1,
+        export_color=export_color,
+        preserve_lineweights=preserve_lineweights,
     )
 
     emit({
@@ -469,6 +482,18 @@ def main() -> int:
         help="ODAFileConverter executable",
     )
 
+    convert_parser.add_argument(
+        "--color",
+        action="store_true",
+        help="Export PDF in color instead of black and white",
+    )
+
+    convert_parser.add_argument(
+        "--no-lineweights",
+        action="store_true",
+        help="Render uniform thin strokes instead of preserving CAD lineweights",
+    )
+
     args = parser.parse_args()
 
     try:
@@ -481,6 +506,8 @@ def main() -> int:
                 args.input,
                 args.output,
                 args.oda,
+                export_color=args.color,
+                preserve_lineweights=not args.no_lineweights,
             )
 
         parser.print_help()

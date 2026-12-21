@@ -20,5 +20,9 @@ public sealed class ConversionOptions
     public bool ConvertTcvn3 { get; set; } = true;
 
     public bool MergePages { get; set; } = true;
+
+    public bool ExportColor { get; set; } = false;
+
+    public bool PreserveLineweights { get; set; } = true;
 }
 

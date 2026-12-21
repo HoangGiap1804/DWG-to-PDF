@@ -178,6 +178,10 @@
                                   IsChecked="{Binding ConvertTcvn3}" Style="{StaticResource OptionCheckBox}"/>
                         <CheckBox Content="Ghép các trang thành một PDF"
                                   IsChecked="{Binding MergePages}" Style="{StaticResource OptionCheckBox}"/>
+                        <CheckBox Content="Xuất PDF có màu"
+                                  IsChecked="{Binding ExportColor}" Style="{StaticResource OptionCheckBox}"/>
+                        <CheckBox Content="Giữ độ dày nét vẽ"
+                                  IsChecked="{Binding PreserveLineweights}" Style="{StaticResource OptionCheckBox}"/>
 
                         <Border Height="1" Background="{StaticResource BorderColor}" Margin="0,8,0,16"/>
 

@@ -28,6 +28,8 @@ public partial class MainViewModel : ObservableObject
     [ObservableProperty] private bool normalizeFonts = true;
     [ObservableProperty] private bool convertTcvn3 = true;
     [ObservableProperty] private bool mergePages = true;
+    [ObservableProperty] private bool exportColor = false;
+    [ObservableProperty] private bool preserveLineweights = true;
     [ObservableProperty] private bool isConverting;
     [ObservableProperty] private double progressPercent;
     [ObservableProperty] private string progressMessage = "Sẵn sàng chuyển đổi.";
@@ -180,7 +182,9 @@ public partial class MainViewModel : ObservableObject
                     ExportLayouts = ExportLayouts,
                     NormalizeFonts = NormalizeFonts,
                     ConvertTcvn3 = ConvertTcvn3,
-                    MergePages = MergePages
+                    MergePages = MergePages,
+                    ExportColor = ExportColor,
+                    PreserveLineweights = PreserveLineweights
                 }
             };
 

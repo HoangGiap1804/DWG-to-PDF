@@ -13,7 +13,7 @@ import ezdxf
 import ezdxf.bbox
 from ezdxf.addons.drawing import Frontend, RenderContext
 from ezdxf.addons.drawing import config as drawing_config
-from ezdxf.addons.drawing import layout, pymupdf
+from ezdxf.addons.drawing import layout, properties as drawing_properties, pymupdf
 from ezdxf.addons.drawing.recorder import Player, Recorder
 from ezdxf.fonts import fonts as ezdxf_fonts
 from ezdxf.math import BoundingBox2d, Vec2
@@ -785,20 +785,43 @@ def _write_merged_pdf(pages_bytes: list[bytes], pdf_file: Path) -> int:
     return len(pages_bytes)
 
 
-def create_black_white_render_config():
-    """Render every CAD entity in black on a white page background."""
+def create_render_config(
+    export_color: bool = False,
+    preserve_lineweights: bool = True,
+):
+    """Create render configuration for color/B&W output and lineweight preservation."""
+    color_policy = (
+        drawing_config.ColorPolicy.COLOR
+        if export_color
+        else drawing_config.ColorPolicy.BLACK
+    )
     return drawing_config.Configuration(
-        color_policy=drawing_config.ColorPolicy.BLACK,
+        color_policy=color_policy,
         background_policy=drawing_config.BackgroundPolicy.WHITE,
+        lineweight_policy=drawing_config.LineweightPolicy.ABSOLUTE,
+        lineweight_scaling=1.0 if preserve_lineweights else 0.0,
     )
 
 
-def dxf_to_pdf(dxf_file, pdf_file):
+def create_black_white_render_config():
+    """Render every CAD entity in black on a white page background."""
+    return create_render_config(export_color=False, preserve_lineweights=True)
+
+
+def dxf_to_pdf(
+    dxf_file,
+    pdf_file,
+    export_color: bool = False,
+    preserve_lineweights: bool = True,
+):
     doc = ezdxf.readfile(dxf_file)
     normalize_vietnamese_fonts(doc)
     bbox_cache = ezdxf.bbox.Cache()
     pages_bytes: list[bytes] = []
-    render_config = create_black_white_render_config()
+    render_config = create_render_config(
+        export_color=export_color,
+        preserve_lineweights=preserve_lineweights,
+    )
 
     psp_layouts = get_paperspace_layouts(doc)
     if psp_layouts:
@@ -819,15 +842,30 @@ def dxf_to_pdf(dxf_file, pdf_file):
     else:
         msp = doc.modelspace()
         sheet_boxes = detect_modelspace_sheets(doc, msp, bbox_cache)
+        ctx = RenderContext(doc)
+        msp_layout_properties = (
+            drawing_properties.LayoutProperties(
+                msp.name,
+                "#ffffff",
+                "#000000",
+                units=ctx.units,
+            )
+            if export_color
+            else None
+        )
 
         if len(sheet_boxes) >= 2:
             recorder = Recorder()
             Frontend(
-                RenderContext(doc),
+                ctx,
                 recorder,
                 config=render_config,
                 bbox_cache=bbox_cache,
-            ).draw_layout(msp, finalize=True)
+            ).draw_layout(
+                msp,
+                finalize=True,
+                layout_properties=msp_layout_properties,
+            )
 
             for sheet_box in sheet_boxes:
                 page_bytes = _render_player_region(recorder, sheet_box)
@@ -841,7 +879,11 @@ def dxf_to_pdf(dxf_file, pdf_file):
                 backend,
                 config=render_config,
                 bbox_cache=bbox_cache,
-            ).draw_layout(msp, finalize=True)
+            ).draw_layout(
+                msp,
+                finalize=True,
+                layout_properties=msp_layout_properties,
+            )
             pages_bytes.append(
                 backend.get_pdf_bytes(layout.Page(0, 0, layout.Units.mm))
             )
@@ -849,7 +891,13 @@ def dxf_to_pdf(dxf_file, pdf_file):
     return _write_merged_pdf(pages_bytes, pdf_file)
 
 
-def batch_convert(input_dir, output_dir, oda_path):
+def batch_convert(
+    input_dir,
+    output_dir,
+    oda_path,
+    export_color: bool = False,
+    preserve_lineweights: bool = True,
+):
     input_dir = Path(input_dir).expanduser().resolve()
     output_dir = Path(output_dir).expanduser().resolve()
     oda_path = resolve_oda_path(oda_path)
@@ -885,7 +933,12 @@ def batch_convert(input_dir, output_dir, oda_path):
 
                 pdf_file = output_dir / f"{dwg_file.stem}.pdf"
 
-                page_count = dxf_to_pdf(dxf_file, pdf_file)
+                page_count = dxf_to_pdf(
+                    dxf_file,
+                    pdf_file,
+                    export_color=export_color,
+                    preserve_lineweights=preserve_lineweights,
+                )
 
                 print(f"SUCCESS: {pdf_file} ({page_count} page(s))")
 
@@ -906,11 +959,23 @@ if __name__ == "__main__":
         required=True,
         help="Path to ODAFileConverter executable"
     )
+    parser.add_argument(
+        "--color",
+        action="store_true",
+        help="Export PDF in color instead of black and white"
+    )
+    parser.add_argument(
+        "--no-lineweights",
+        action="store_true",
+        help="Render uniform thin strokes instead of preserving CAD lineweights"
+    )
 
     args = parser.parse_args()
 
     batch_convert(
         args.input,
         args.output,
-        args.oda
+        args.oda,
+        export_color=args.color,
+        preserve_lineweights=not args.no_lineweights,
     )
