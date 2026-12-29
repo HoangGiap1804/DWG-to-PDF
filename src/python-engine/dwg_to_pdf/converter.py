@@ -1,9 +1,11 @@
 
 import argparse
+import bisect
 import copy
 import os
 import re
 import shutil
+import statistics
 import subprocess
 import tempfile
 import sys
@@ -15,8 +17,17 @@ from ezdxf.addons.drawing import Frontend, RenderContext
 from ezdxf.addons.drawing import config as drawing_config
 from ezdxf.addons.drawing import layout, properties as drawing_properties, pymupdf
 from ezdxf.addons.drawing.recorder import Player, Recorder
+from ezdxf.addons.drawing.text import (
+    DXF_MTEXT_ALIGNMENT_TO_ALIGNMENT,
+    DXF_TEXT_ALIGNMENT_TO_ALIGNMENT,
+    HAlignment,
+    VAlignment,
+)
+from ezdxf.addons.drawing.unified_text_renderer import UnifiedTextRenderer
+from ezdxf.enums import TextEntityAlignment
 from ezdxf.fonts import fonts as ezdxf_fonts
 from ezdxf.math import BoundingBox2d, Vec2
+from ezdxf.tools.text import text_wrap
 import pymupdf as fitz
 
 
@@ -274,7 +285,57 @@ TCVN3_MAP = {
 }
 _AMBIGUOUS_LATIN1 = {"\u00b5", "\u00d7", "\u00d8", "\u00f7"}
 _MTEXT_FONT_RE = re.compile(r"(\\[fF])([^|;]+)")
+_MTEXT_FONT_CODE_RE = re.compile(r"(\\[fF])([^|;]+)([^;]*;)")
+_MTEXT_WIDTH_CODE_RE = re.compile(r"(\\[wW])([+-]?(?:\d+\.?\d*|\.\d+))([xX]?;)")
 _MTEXT_CODE_RE = re.compile(r"(\\[fFAHWQCSTp][^;]*;|\\[PLlKkOo~\\{}]|\{|\})")
+
+_SANS_UNICODE_CANDIDATES = (
+    ("arial.ttf", "Arial"),
+    ("LiberationSans-Regular.ttf", "Liberation Sans"),
+    ("tahoma.ttf", "Tahoma"),
+    ("DejaVuSans.ttf", "DejaVu Sans"),
+    ("ARIALUNI.ttf", "Arial Unicode MS"),
+)
+_SERIF_UNICODE_CANDIDATES = (
+    ("times.ttf", "Times New Roman"),
+    ("LiberationSerif-Regular.ttf", "Liberation Serif"),
+    ("DejaVuSerif.ttf", "DejaVu Serif"),
+    *_SANS_UNICODE_CANDIDATES,
+)
+_NARROW_TCVN3_TOKENS = (
+    "narrow",
+    "arialn",
+    "helvetins",
+    "universe",
+    "condensed",
+)
+_MIN_TABLE_TEXT_FIT_SCALE = 0.55
+
+
+def _resolve_unicode_font(serif: bool = False) -> tuple[str, str]:
+    """Return an installed (font_filename, font_family) supporting Vietnamese Unicode."""
+    candidates = _SERIF_UNICODE_CANDIDATES if serif else _SANS_UNICODE_CANDIDATES
+    fm = ezdxf_fonts.font_manager
+    for filename, family in candidates:
+        ff = fm.get_font_face(filename)
+        if ff is not None and ff.filename.lower() == filename.lower():
+            return filename, family
+        matched = fm.find_best_match(family=family)
+        if matched is not None and matched.family.lower() == family.lower():
+            return matched.filename, family
+    return "DejaVuSans.ttf", "DejaVu Sans"
+
+
+def _is_tcvn3_serif_font(font_name: str) -> bool:
+    stem = Path(font_name.strip()).stem.lower()
+    return any(tok in stem for tok in ("time", "bodoni", "centur", "palatino"))
+
+
+def _tcvn3_width_factor(font_name: str) -> float:
+    compact = re.sub(r"[\s_\-]+", "", Path(font_name.strip()).stem.lower())
+    if any(token in compact for token in _NARROW_TCVN3_TOKENS):
+        return 0.78
+    return 1.0
 
 
 def _is_tcvn3_font_name(font_name: str) -> bool:
@@ -329,14 +390,25 @@ def _convert_tcvn3_segment(text: str, force: bool = False, uppercase: bool = Fal
     return converted.upper() if uppercase else converted
 
 
-def _convert_mtext_value(text: str, force: bool = False, uppercase: bool = False) -> str:
+def _convert_mtext_value(
+    text: str,
+    force: bool = False,
+    uppercase: bool = False,
+    apply_inline_narrow: bool = True,
+    base_width_factor: float = 1.0,
+) -> str:
     if not text:
         return text
 
     def _replace_inline_font(match: re.Match) -> str:
-        prefix, font_name = match.group(1), match.group(2)
+        prefix, font_name, rest = match.group(1), match.group(2), match.group(3)
         if _is_tcvn3_font_name(font_name):
-            return f"{prefix}DejaVu Sans"
+            _, family = _resolve_unicode_font(serif=_is_tcvn3_serif_font(font_name))
+            narrow = _tcvn3_width_factor(font_name) if apply_inline_narrow else 1.0
+            replacement = f"{prefix}{family}{rest}"
+            if narrow < 1.0:
+                replacement += f"\\W{base_width_factor * narrow:.3f};"
+            return replacement
         return match.group(0)
 
     has_inline_tcvn3 = any(
@@ -349,7 +421,7 @@ def _convert_mtext_value(text: str, force: bool = False, uppercase: bool = False
         if not part:
             continue
         if _MTEXT_CODE_RE.fullmatch(part):
-            converted_parts.append(_MTEXT_FONT_RE.sub(_replace_inline_font, part))
+            converted_parts.append(_MTEXT_FONT_CODE_RE.sub(_replace_inline_font, part))
         else:
             converted_parts.append(
                 _convert_tcvn3_segment(part, force=use_force, uppercase=uppercase)
@@ -361,36 +433,71 @@ def normalize_vietnamese_fonts(doc) -> None:
     """Convert legacy TCVN3 Vietnamese CAD text to Unicode and normalize .Vn* styles."""
     tcvn3_styles: set[str] = set()
     tcvn3_caps_styles: set[str] = set()
+    tcvn3_narrow_styles: dict[str, float] = {}
+    style_orig_widths: dict[str, float] = {}
 
     for style in doc.styles:
         style_key = style.dxf.name.lower()
         font_name = style.dxf.get("font", "")
         ext_family, italic, bold = style.get_extended_font_data()
+        orig_width = float(style.dxf.width) if style.dxf.hasattr("width") else 1.0
+        style_orig_widths[style_key] = orig_width
 
         if _is_tcvn3_font_name(font_name) or _is_tcvn3_font_name(ext_family):
             tcvn3_styles.add(style_key)
             if _is_tcvn3_caps_font(font_name) or _is_tcvn3_caps_font(ext_family):
                 tcvn3_caps_styles.add(style_key)
-            style.dxf.font = "DejaVuSans.ttf"
-            if ext_family:
-                style.set_extended_font_data("DejaVu Sans", italic=italic, bold=bold)
 
-    def _style_flags(entity) -> tuple[bool, bool]:
+            source_name = font_name if _is_tcvn3_font_name(font_name) else ext_family
+            is_serif = _is_tcvn3_serif_font(source_name)
+            font_file, font_family = _resolve_unicode_font(serif=is_serif)
+            style.dxf.font = font_file
+            if ext_family:
+                style.set_extended_font_data(font_family, italic=italic, bold=bold)
+
+            narrow_factor = min(
+                _tcvn3_width_factor(font_name),
+                _tcvn3_width_factor(ext_family),
+            )
+            if narrow_factor < 1.0:
+                tcvn3_narrow_styles[style_key] = narrow_factor
+                style.dxf.width = orig_width * narrow_factor
+
+    def _style_flags(entity) -> tuple[bool, bool, str]:
         style_key = entity.dxf.get("style", "Standard").lower()
-        return style_key in tcvn3_styles, style_key in tcvn3_caps_styles
+        return style_key in tcvn3_styles, style_key in tcvn3_caps_styles, style_key
 
     def _fix_text_entity(entity) -> None:
         dxftype = entity.dxftype()
         if dxftype in ("TEXT", "ATTRIB", "ATTDEF"):
             raw = entity.dxf.get("text", "")
+            force, caps, style_key = _style_flags(entity)
             if raw:
-                force, caps = _style_flags(entity)
                 entity.dxf.text = _convert_tcvn3_segment(raw, force=force, uppercase=caps)
+
+            # Inherit STYLE width factor when entity width is omitted, and preserve
+            # condensed width when substituting narrow .Vn* fonts.
+            has_explicit_width = entity.dxf.hasattr("width")
+            base_w = (
+                float(entity.dxf.width)
+                if has_explicit_width
+                else style_orig_widths.get(style_key, 1.0)
+            )
+            new_w = base_w * tcvn3_narrow_styles.get(style_key, 1.0)
+            if new_w > 0.0 and (has_explicit_width or abs(new_w - 1.0) > 1e-6):
+                entity.dxf.width = new_w
         elif dxftype == "MTEXT":
             raw = entity.text
             if raw:
-                force, caps = _style_flags(entity)
-                entity.text = _convert_mtext_value(raw, force=force, uppercase=caps)
+                force, caps, style_key = _style_flags(entity)
+                orig_style_w = style_orig_widths.get(style_key, 1.0)
+                entity.text = _convert_mtext_value(
+                    raw,
+                    force=force,
+                    uppercase=caps,
+                    apply_inline_narrow=style_key not in tcvn3_narrow_styles,
+                    base_width_factor=orig_style_w,
+                )
         elif dxftype == "DIMENSION":
             raw = entity.dxf.get("text", "")
             if raw:
@@ -402,6 +509,395 @@ def normalize_vietnamese_fonts(doc) -> None:
             if entity.dxftype() == "INSERT":
                 for attrib in entity.attribs:
                     _fix_text_entity(attrib)
+
+
+def _merge_collinear_intervals(
+    segments: list[tuple[float, float, float]], coord_tol: float
+) -> dict[float, list[tuple[float, float]]]:
+    """Group collinear axis-aligned segments and merge overlapping/touching spans."""
+    if not segments:
+        return {}
+    segments.sort(key=lambda s: s[0])
+    groups: list[tuple[float, list[tuple[float, float]]]] = []
+    for coord, start, end in segments:
+        if start > end:
+            start, end = end, start
+        if not groups or coord - groups[-1][0] > coord_tol:
+            groups.append((coord, [(start, end)]))
+        else:
+            groups[-1][1].append((start, end))
+
+    merged: dict[float, list[tuple[float, float]]] = {}
+    for coord, spans in groups:
+        spans.sort()
+        out: list[tuple[float, float]] = [spans[0]]
+        for s, e in spans[1:]:
+            prev_s, prev_e = out[-1]
+            if s <= prev_e + coord_tol:
+                out[-1] = (prev_s, max(prev_e, e))
+            else:
+                out.append((s, e))
+        merged[coord] = out
+    return merged
+
+
+def _spans_cover(
+    spans: list[tuple[float, float]], start: float, end: float, tol: float
+) -> float:
+    """Return total overlap length between sorted spans and [start, end]."""
+    lo = start - tol
+    hi = end + tol
+    covered = 0.0
+    for s, e in spans:
+        if e < lo:
+            continue
+        if s > hi:
+            break
+        covered += max(0.0, min(e, end) - max(s, start))
+    return covered
+
+
+def _has_covering_span(
+    spans: list[tuple[float, float]], start: float, end: float, tol: float, ratio: float = 0.85
+) -> bool:
+    length = end - start
+    if length <= 0.0:
+        return False
+    return _spans_cover(spans, start, end, tol) >= ratio * length
+
+
+def _collect_axis_aligned_segments(
+    entities, doc
+) -> tuple[list[tuple[float, float, float]], list[tuple[float, float, float]]]:
+    h_segs: list[tuple[float, float, float]] = []
+    v_segs: list[tuple[float, float, float]] = []
+
+    def _add_seg(p1: Vec2, p2: Vec2) -> None:
+        dx = abs(p2.x - p1.x)
+        dy = abs(p2.y - p1.y)
+        if dx == 0.0 and dy == 0.0:
+            return
+        tol = max(1e-4, max(dx, dy) * 1e-3)
+        if dy <= tol and dx > tol:
+            h_segs.append(((p1.y + p2.y) * 0.5, min(p1.x, p2.x), max(p1.x, p2.x)))
+        elif dx <= tol and dy > tol:
+            v_segs.append(((p1.x + p2.x) * 0.5, min(p1.y, p2.y), max(p1.y, p2.y)))
+
+    for entity in entities:
+        if not _is_entity_visible(entity, doc):
+            continue
+        dxftype = entity.dxftype()
+        if dxftype == "LINE":
+            s, e = entity.dxf.start, entity.dxf.end
+            _add_seg(Vec2(s.x, s.y), Vec2(e.x, e.y))
+        elif dxftype == "LWPOLYLINE":
+            pts = [Vec2(p[0], p[1]) for p in entity.get_points("xy")]
+            n = len(pts)
+            for i in range(n - 1):
+                _add_seg(pts[i], pts[i + 1])
+            if entity.closed and n >= 2:
+                _add_seg(pts[-1], pts[0])
+        elif dxftype == "POLYLINE" and entity.is_2d_polyline:
+            pts = [Vec2(v.dxf.location.x, v.dxf.location.y) for v in entity.vertices]
+            n = len(pts)
+            for i in range(n - 1):
+                _add_seg(pts[i], pts[i + 1])
+            if entity.is_closed and n >= 2:
+                _add_seg(pts[-1], pts[0])
+
+    return h_segs, v_segs
+
+
+def _find_enclosing_table_cell(
+    ax: float,
+    cy: float,
+    cap_h: float,
+    h_coords: list[float],
+    h_map: dict[float, list[tuple[float, float]]],
+    v_coords: list[float],
+    v_map: dict[float, list[tuple[float, float]]],
+    tol: float,
+) -> tuple[float, float, float, float] | None:
+    """Return (x_left, x_right, y_bot, y_top) if (ax, cy) sits inside a table cell."""
+    min_row_h = 1.1 * cap_h
+    max_row_h = 4.5 * cap_h
+
+    idx_y = bisect.bisect_left(h_coords, cy)
+
+    y_top: float | None = None
+    for i in range(idx_y, len(h_coords)):
+        y = h_coords[i]
+        if y <= cy:
+            continue
+        if y - cy > max_row_h:
+            break
+        if _spans_cover(h_map[y], ax - tol, ax + tol, tol) > 0.0:
+            y_top = y
+            break
+    if y_top is None:
+        return None
+
+    y_bot: float | None = None
+    for i in range(idx_y - 1, -1, -1):
+        y = h_coords[i]
+        if y >= cy:
+            continue
+        if y_top - y > max_row_h:
+            break
+        if _spans_cover(h_map[y], ax - tol, ax + tol, tol) > 0.0:
+            y_bot = y
+            break
+    if y_bot is None:
+        return None
+
+    row_h = y_top - y_bot
+    if not (min_row_h <= row_h <= max_row_h):
+        return None
+
+    idx_x = bisect.bisect_left(v_coords, ax)
+
+    x_right: float | None = None
+    for i in range(idx_x, len(v_coords)):
+        x = v_coords[i]
+        if x <= ax:
+            continue
+        if _has_covering_span(v_map[x], y_bot, y_top, tol, ratio=0.85):
+            x_right = x
+            break
+    if x_right is None:
+        return None
+
+    x_left: float | None = None
+    for i in range(idx_x - 1, -1, -1):
+        x = v_coords[i]
+        if x >= ax:
+            continue
+        if _has_covering_span(v_map[x], y_bot, y_top, tol, ratio=0.85):
+            x_left = x
+            break
+    if x_left is None:
+        return None
+
+    if x_right - x_left <= cap_h * 0.8:
+        return None
+
+    # Both horizontal borders must span the full cell width.
+    if not _has_covering_span(h_map[y_top], x_left, x_right, tol, ratio=0.90):
+        return None
+    if not _has_covering_span(h_map[y_bot], x_left, x_right, tol, ratio=0.90):
+        return None
+
+    # Confirm this is part of a connected multi-row or multi-column grid table,
+    # not an isolated rectangle sitting near an unrelated line.
+    min_neighbor_gap = 0.5 * cap_h
+    has_neighbor_row = False
+    for y in h_coords:
+        if y > y_top + min_neighbor_gap and y - y_top <= max_row_h:
+            if (
+                _has_covering_span(h_map[y], x_left, x_right, tol, ratio=0.85)
+                and _has_covering_span(v_map[x_left], y_top, y, tol, ratio=0.85)
+                and _has_covering_span(v_map[x_right], y_top, y, tol, ratio=0.85)
+            ):
+                has_neighbor_row = True
+                break
+        elif y < y_bot - min_neighbor_gap and y_bot - y <= max_row_h:
+            if (
+                _has_covering_span(h_map[y], x_left, x_right, tol, ratio=0.85)
+                and _has_covering_span(v_map[x_left], y, y_bot, tol, ratio=0.85)
+                and _has_covering_span(v_map[x_right], y, y_bot, tol, ratio=0.85)
+            ):
+                has_neighbor_row = True
+                break
+
+    if not has_neighbor_row:
+        has_neighbor_col = False
+        for x in v_coords:
+            if x > x_right + min_neighbor_gap:
+                if (
+                    _has_covering_span(v_map[x], y_bot, y_top, tol, ratio=0.80)
+                    and _has_covering_span(h_map[y_top], x_right, x, tol, ratio=0.85)
+                    and _has_covering_span(h_map[y_bot], x_right, x, tol, ratio=0.85)
+                ):
+                    has_neighbor_col = True
+                    break
+            elif x < x_left - min_neighbor_gap:
+                if (
+                    _has_covering_span(v_map[x], y_bot, y_top, tol, ratio=0.80)
+                    and _has_covering_span(h_map[y_top], x, x_left, tol, ratio=0.85)
+                    and _has_covering_span(h_map[y_bot], x, x_left, tol, ratio=0.85)
+                ):
+                    has_neighbor_col = True
+                    break
+        if not has_neighbor_col:
+            return None
+
+    return x_left, x_right, y_bot, y_top
+
+
+def _scale_mtext_width(text: str, scale: float, base_width: float) -> str:
+    """Scale inline \\W width codes (or prepend one) in an MTEXT string."""
+    if _MTEXT_WIDTH_CODE_RE.search(text):
+        def _repl(match: re.Match) -> str:
+            prefix, val, suffix = match.group(1), match.group(2), match.group(3)
+            new_val = max(0.3, float(val) * scale)
+            return f"{prefix}{new_val:.3f}{suffix}"
+        return _MTEXT_WIDTH_CODE_RE.sub(_repl, text)
+
+    new_w = max(0.3, base_width * scale)
+    return f"{{\\W{new_w:.3f};{text}}}"
+
+
+def _fit_text_entities_in_container(
+    entities, doc, text_renderer: UnifiedTextRenderer, style_fonts: dict[str, ezdxf_fonts.FontFace]
+) -> None:
+    entity_list = list(entities)
+    if not entity_list:
+        return
+
+    text_entities = []
+    text_heights: list[float] = []
+    for entity in entity_list:
+        if not _is_entity_visible(entity, doc):
+            continue
+        dxftype = entity.dxftype()
+        if dxftype in ("TEXT", "ATTRIB", "ATTDEF"):
+            rot = float(entity.dxf.get("rotation", 0.0)) % 360.0
+            if not (rot <= 1.0 or rot >= 359.0):
+                continue
+            if entity.get_align_enum() in (
+                TextEntityAlignment.ALIGNED,
+                TextEntityAlignment.FIT,
+            ):
+                continue
+            h = float(entity.dxf.get("height", 0.0))
+            if h > 0.0 and entity.dxf.get("text", "").strip():
+                text_entities.append(entity)
+                text_heights.append(h)
+        elif dxftype == "MTEXT":
+            rot = float(entity.get_rotation()) % 360.0
+            if not (rot <= 1.0 or rot >= 359.0):
+                continue
+            h = float(entity.dxf.get("char_height", 0.0))
+            if h > 0.0 and entity.plain_text().strip():
+                text_entities.append(entity)
+                text_heights.append(h)
+
+    if not text_entities:
+        return
+
+    h_segs, v_segs = _collect_axis_aligned_segments(entity_list, doc)
+    if len(h_segs) < 3 or len(v_segs) < 2:
+        return
+
+    median_h = statistics.median(text_heights)
+    coord_tol = max(1e-3, 0.04 * median_h)
+    h_map = _merge_collinear_intervals(h_segs, coord_tol)
+    v_map = _merge_collinear_intervals(v_segs, coord_tol)
+    h_coords = sorted(h_map.keys())
+    v_coords = sorted(v_map.keys())
+    if len(h_coords) < 3 or len(v_coords) < 2:
+        return
+
+    for entity in text_entities:
+        dxftype = entity.dxftype()
+        style_key = entity.dxf.get("style", "Standard").lower()
+        font_face = style_fonts.get(style_key) or ezdxf_fonts.FontFace()
+
+        if dxftype in ("TEXT", "ATTRIB", "ATTDEF"):
+            align_enum = entity.get_align_enum()
+            halign, valign = DXF_TEXT_ALIGNMENT_TO_ALIGNMENT[align_enum]
+            insert = (
+                entity.dxf.insert
+                if align_enum == TextEntityAlignment.LEFT
+                else entity.dxf.align_point
+            )
+            wcs_pos = entity.ocs().to_wcs(insert)
+            ax, ay = float(wcs_pos.x), float(wcs_pos.y)
+            cap_h = float(entity.dxf.height)
+            cur_width_factor = float(entity.dxf.width) if entity.dxf.hasattr("width") else 1.0
+            raw_text = entity.dxf.get("text", "")
+            line_w = (
+                text_renderer.get_text_line_width(raw_text, font_face, cap_h)
+                * cur_width_factor
+            )
+        else:
+            halign, valign = DXF_MTEXT_ALIGNMENT_TO_ALIGNMENT[entity.dxf.attachment_point]
+            pos = entity.dxf.insert
+            ax, ay = float(pos.x), float(pos.y)
+            cap_h = float(entity.dxf.char_height)
+            style_name = entity.dxf.get("style", "Standard")
+            style = doc.styles.get(style_name) if style_name in doc.styles else None
+            cur_width_factor = (
+                float(style.dxf.width)
+                if (style is not None and style.dxf.hasattr("width"))
+                else 1.0
+            )
+            w_match = _MTEXT_WIDTH_CODE_RE.search(entity.text)
+            if w_match:
+                cur_width_factor = float(w_match.group(2))
+            box_w = float(entity.dxf.width) if entity.dxf.hasattr("width") and float(entity.dxf.width) > 0.0 else None
+            plain = entity.plain_text()
+            lines = text_wrap(
+                plain,
+                box_w,
+                lambda s: text_renderer.get_text_line_width(s, font_face, cap_h) * cur_width_factor,
+            )
+            line_w = max(
+                (text_renderer.get_text_line_width(line, font_face, cap_h) * cur_width_factor for line in lines),
+                default=0.0,
+            )
+
+        if line_w <= 0.0:
+            continue
+
+        if valign == VAlignment.TOP:
+            cy = ay - 0.5 * cap_h
+        elif valign in (VAlignment.LOWER_CASE_CENTER, VAlignment.UPPER_CASE_CENTER):
+            cy = ay
+        else:
+            cy = ay + 0.5 * cap_h
+
+        cell = _find_enclosing_table_cell(
+            ax, cy, cap_h, h_coords, h_map, v_coords, v_map, tol=max(coord_tol, 0.08 * cap_h)
+        )
+        if cell is None:
+            continue
+
+        x_left, x_right, _y_bot, _y_top = cell
+        cell_w = x_right - x_left
+        pad = min(0.35 * cap_h, 0.06 * cell_w)
+
+        if halign == HAlignment.LEFT:
+            avail = (x_right - pad) - ax
+        elif halign == HAlignment.RIGHT:
+            avail = ax - (x_left + pad)
+        else:
+            avail = 2.0 * min(ax - (x_left + pad), (x_right - pad) - ax)
+
+        if avail <= 0.0 or line_w <= avail:
+            continue
+
+        scale = max(_MIN_TABLE_TEXT_FIT_SCALE, avail / line_w)
+        if scale >= 0.995:
+            continue
+
+        if dxftype in ("TEXT", "ATTRIB", "ATTDEF"):
+            entity.dxf.width = cur_width_factor * scale
+        else:
+            entity.text = _scale_mtext_width(entity.text, scale, cur_width_factor)
+
+
+def fit_text_in_table_cells(doc) -> None:
+    """Horizontally compress table cell text that overflows cell borders after font mapping."""
+    ctx = RenderContext(doc)
+    style_fonts = {name.lower(): face for name, face in ctx.fonts.items()}
+    text_renderer = UnifiedTextRenderer()
+
+    for block in doc.blocks:
+        name = block.name
+        if name.startswith("*D") or name.startswith("*X"):
+            continue
+        _fit_text_entities_in_container(block, doc, text_renderer, style_fonts)
 
 
 def _box_area(box: BoundingBox2d) -> float:
@@ -816,6 +1312,7 @@ def dxf_to_pdf(
 ):
     doc = ezdxf.readfile(dxf_file)
     normalize_vietnamese_fonts(doc)
+    fit_text_in_table_cells(doc)
     bbox_cache = ezdxf.bbox.Cache()
     pages_bytes: list[bytes] = []
     render_config = create_render_config(
